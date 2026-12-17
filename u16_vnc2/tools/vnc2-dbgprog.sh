@@ -7,11 +7,12 @@
 #   vnc2-dbgprog.sh /dev/ttyUSB0 -d "VNC2 Debug" fw.rom
 #   vnc2-dbgprog.sh /dev/ttyUSB0 -a            # probe: lists the chip if it answers
 #
-# Wiring (assumed, not yet tried): adapter RX straight to VNC2 pin 11 (DBG on
-# U16 header X3), adapter TX to the same wire through a Schottky diode
-# (cathode at TX), pull-up to 3.3 V, common GND. 1 Mbaud 8N1.
+# Wiring (not yet tried, see ../docs/dbg_wiring.png): X3.6 (DBG, VNC2 pin 11)
+# straight to adapter RX and through a Schottky diode to adapter TX (cathode
+# at TX), 1k pull-up from X3.6 to X3.4 (+3V3), X3.2 to adapter GND. 1 Mbaud 8N1.
 #
-# Environment: VNC2_DBG_LOG=file (hex log of all traffic), VNC2_DBG_ECHO=strip.
+# Environment: VNC2_DBG_LOG=file (hex log of all traffic),
+# VNC2_DBG_ECHO=strip (default; set to "none" to keep the echo).
 set -euo pipefail
 
 TC="${VNC2_TOOLCHAIN:-$HOME/.local/share/vnc2-toolchain}"
@@ -38,6 +39,9 @@ cp "$TC/bin/VinPrg.exe" "$TC/bin/VinDbg.dll" "$SHIM" "$WORK/"
 "$WINE" wineboot -u >/dev/null 2>&1 || true
 ln -sfn "$(readlink -f "$TTY")" "$WINEPREFIX/dosdevices/com99"
 export VNC2_DBG_COM=COM99
+# the Debug Module mutes its receiver while it sends (TXEN gates both
+# buffers), so VinDbg never sees an echo; a diode-joined TX/RX always does
+export VNC2_DBG_ECHO="${VNC2_DBG_ECHO:-strip}"
 
 # file arguments are passed as Windows paths
 ARGS=()
