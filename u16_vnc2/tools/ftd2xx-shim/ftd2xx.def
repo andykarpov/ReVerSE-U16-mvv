@@ -1,0 +1,15 @@
+LIBRARY ftd2xx.dll
+EXPORTS
+	FT_Close @2
+	FT_Read @3
+	FT_Write @4
+	FT_SetBaudRate @7
+	FT_SetDataCharacteristics @8
+	FT_SetFlowControl @9
+	FT_ClrDtr @11
+	FT_Purge @16
+	FT_GetQueueStatus @18
+	FT_OpenEx @27
+	FT_SetLatencyTimer @29
+	FT_CreateDeviceInfoList @70
+	FT_GetDeviceInfoList @71
