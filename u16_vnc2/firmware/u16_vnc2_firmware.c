@@ -342,8 +342,10 @@ uint8 hid_set_boot_protocol(VOS_HANDLE hHID)
 {
 	usbHostHID_ioctl_t hid_iocb;
 
+	vos_memset(&hid_iocb, 0, sizeof(hid_iocb));
 	hid_iocb.ioctl_code = VOS_IOCTL_USBHOSTHID_SET_PROTOCOL;
 	hid_iocb.protocolType = USB_HID_PROTOCOL_TYPE_BOOT;
+	hid_iocb.set.data = NULL;	// SET_PROTOCOL has no data stage
 	return vos_dev_ioctl(hHID, &hid_iocb) == USBHOSTHID_OK;
 }
 
@@ -352,6 +354,21 @@ uint8 port_enumerated(VOS_HANDLE hUSB)
 {
 	return usbhost_connect_state(hUSB) == PORT_STATE_ENUMERATED;
 }
+
+// Blink the LED (when nothing is in use) until the port is empty again.
+void wait_unplug(VOS_HANDLE hUSB)
+{
+	while (port_enumerated(hUSB))
+	{
+		vos_delay_msecs(250);
+		if(!connectedCount)
+			led(OFF);
+		vos_delay_msecs(250);
+		led(ON);
+	}
+}
+
+#define ATTACH_TRIES 5		// attach/probe attempts before giving up on a device
 
 // Read the report descriptor and input report size of an attached HID
 // device. Returns the device kind (HID Generic Desktop usage: 2 mouse,
@@ -455,6 +472,8 @@ void firmware(uint8 hostId, uint8 hidId)
 	usbhost_device_handle_ex ifHID;
 	usbhost_ioctl_cb_class_t cls;
 	uint8 * localBuf = hostId == 0 ? &buf[0] : &buf2[0];
+	uint8 failures = 0;
+	uint8 enumerated;
 
 	// the host controller handle stays open for the life of the thread
 	hUSBHOST = vos_dev_open(hostId);
@@ -475,7 +494,10 @@ void firmware(uint8 hostId, uint8 hidId)
 			number(hostId);
 			message(eol);
 #endif
-		} while (!port_enumerated(hUSBHOST));
+			enumerated = port_enumerated(hUSBHOST);
+			if (!enumerated)
+				failures = 0;	// port empty: next device gets all its tries
+		} while (!enumerated);
 
 #ifdef DEBUG
 		message("Enumeration complete ");
@@ -490,29 +512,37 @@ void firmware(uint8 hostId, uint8 hidId)
 			message("No HID device found");
 			message(eol);
 #endif
-			// not a HID device: leave it alone until it is unplugged
-			while (port_enumerated(hUSBHOST))
-				vos_delay_msecs(500);
-			continue;
+			deviceType = 0;
+		}
+		else
+		{
+			get_class_info(hUSBHOST, ifHID, &cls);
+#ifdef DEBUG
+			message("Interface class/subclass/protocol ");
+			number(cls.dev_class); message(" ");
+			number(cls.dev_subclass); message(" ");
+			number(cls.dev_protocol);
+			message(eol);
+#endif
+			deviceType = hid_probe(hUSBHOST_HID, &cls, localBuf, &reportLen);
+			if (deviceType == 0)
+				HID_detach(hUSBHOST_HID);
 		}
 
-		get_class_info(hUSBHOST, ifHID, &cls);
-#ifdef DEBUG
-		message("Interface class/subclass/protocol ");
-		number(cls.dev_class); message(" ");
-		number(cls.dev_subclass); message(" ");
-		number(cls.dev_protocol);
-		message(eol);
-#endif
-		deviceType = hid_probe(hUSBHOST_HID, &cls, localBuf, &reportLen);
 		if (deviceType == 0)
 		{
-			// unsupported HID device: release it and wait for unplug
-			HID_detach(hUSBHOST_HID);
-			while (port_enumerated(hUSBHOST))
-				vos_delay_msecs(500);
+			// retry a few times (transient errors right after power-up),
+			// then leave the device alone until it is unplugged
+			if (++failures < ATTACH_TRIES)
+			{
+				vos_delay_msecs(1000);
+				continue;
+			}
+			wait_unplug(hUSBHOST);
+			failures = 0;
 			continue;
 		}
+		failures = 0;
 
 		connectedCount++;
 		led(ON);
