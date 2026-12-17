@@ -217,7 +217,7 @@ unsigned char usbhost_connect_state(VOS_HANDLE hUSB)
 }
 
 
-VOS_HANDLE hid_attach(VOS_HANDLE hUSB, unsigned char devHID)
+VOS_HANDLE hid_attach(VOS_HANDLE hUSB, unsigned char devHID, usbhost_device_handle_ex *ifOut)
 {
 	usbhost_device_handle_ex ifHID = 0;
 	usbhost_ioctl_cb_t hc_iocb;
@@ -241,6 +241,8 @@ VOS_HANDLE hid_attach(VOS_HANDLE hUSB, unsigned char devHID)
 	{
 		return NULL;
 	}
+
+	*ifOut = ifHID;
 
 	// now we have a device, intialise a HID driver with it
 	hHID = vos_dev_open(devHID);
@@ -320,6 +322,31 @@ void send_packet(uint8 hostId, uint8 deviceType, uint8 *report, uint16 len)
 }
 		
 
+// Interface class, subclass and protocol of an attached interface.
+// Boot keyboards report subclass 1 / protocol 1, boot mice 1 / 2.
+uint8 get_class_info(VOS_HANDLE hUSB, usbhost_device_handle_ex ifDev, usbhost_ioctl_cb_class_t *cls)
+{
+	usbhost_ioctl_cb_t hc_iocb;
+
+	cls->dev_class = 0;
+	cls->dev_subclass = 0;
+	cls->dev_protocol = 0;
+	hc_iocb.ioctl_code = VOS_IOCTL_USBHOST_DEVICE_GET_CLASS_INFO;
+	hc_iocb.handle.dif = ifDev;
+	hc_iocb.get = cls;
+	return vos_dev_ioctl(hUSB, &hc_iocb) == USBHOST_OK;
+}
+
+// Switch a HID interface to the boot protocol (fixed report formats).
+uint8 hid_set_boot_protocol(VOS_HANDLE hHID)
+{
+	usbHostHID_ioctl_t hid_iocb;
+
+	hid_iocb.ioctl_code = VOS_IOCTL_USBHOSTHID_SET_PROTOCOL;
+	hid_iocb.protocolType = USB_HID_PROTOCOL_TYPE_BOOT;
+	return vos_dev_ioctl(hHID, &hid_iocb) == USBHOSTHID_OK;
+}
+
 // Returns non-zero while a device is enumerated on the port.
 uint8 port_enumerated(VOS_HANDLE hUSB)
 {
@@ -329,11 +356,32 @@ uint8 port_enumerated(VOS_HANDLE hUSB)
 // Read the report descriptor and input report size of an attached HID
 // device. Returns the device kind (HID Generic Desktop usage: 2 mouse,
 // 4 joystick, 6 keyboard, ...) or 0 if the device is not supported.
-uint8 hid_probe(VOS_HANDLE hHID, uint8 *localBuf, uint8 *reportLen)
+uint8 hid_probe(VOS_HANDLE hHID, usbhost_ioctl_cb_class_t *cls, uint8 *localBuf, uint8 *reportLen)
 {
 	usbHostHID_ioctl_t hid_iocb;
 	unsigned char status;
 	uint8 deviceType;
+
+	// A boot keyboard is switched to the boot protocol: its report is then
+	// always the 8-byte layout the FPGA expects (modifiers, reserved,
+	// 6 key codes), whatever its report descriptor says (report IDs,
+	// NKRO bitmaps, media keys first, ...).
+	if (cls->dev_subclass == 1 && cls->dev_protocol == 1)
+	{
+		if (hid_set_boot_protocol(hHID))
+		{
+#ifdef DEBUG
+			message("Boot keyboard");
+			message(eol);
+#endif
+			*reportLen = PACKET_DATA_LEN;
+			return 0x06;
+		}
+#ifdef DEBUG
+		message("SET_PROTOCOL failed, using report descriptor");
+		message(eol);
+#endif
+	}
 
 	// get report descriptor
 	hid_iocb.descriptorType = USB_DESCRIPTOR_TYPE_REPORT;
@@ -404,6 +452,8 @@ void firmware(uint8 hostId, uint8 hidId)
 	uint8 deviceType;
 	VOS_HANDLE hUSBHOST;
 	VOS_HANDLE hUSBHOST_HID;
+	usbhost_device_handle_ex ifHID;
+	usbhost_ioctl_cb_class_t cls;
 	uint8 * localBuf = hostId == 0 ? &buf[0] : &buf2[0];
 
 	// the host controller handle stays open for the life of the thread
@@ -433,7 +483,7 @@ void firmware(uint8 hostId, uint8 hidId)
 		message(eol);
 #endif
 
-		hUSBHOST_HID = hid_attach(hUSBHOST, hidId);
+		hUSBHOST_HID = hid_attach(hUSBHOST, hidId, &ifHID);
 		if (hUSBHOST_HID == NULL)
 		{
 #ifdef DEBUG
@@ -446,7 +496,15 @@ void firmware(uint8 hostId, uint8 hidId)
 			continue;
 		}
 
-		deviceType = hid_probe(hUSBHOST_HID, localBuf, &reportLen);
+		get_class_info(hUSBHOST, ifHID, &cls);
+#ifdef DEBUG
+		message("Interface class/subclass/protocol ");
+		number(cls.dev_class); message(" ");
+		number(cls.dev_subclass); message(" ");
+		number(cls.dev_protocol);
+		message(eol);
+#endif
+		deviceType = hid_probe(hUSBHOST_HID, &cls, localBuf, &reportLen);
 		if (deviceType == 0)
 		{
 			// unsupported HID device: release it and wait for unplug
