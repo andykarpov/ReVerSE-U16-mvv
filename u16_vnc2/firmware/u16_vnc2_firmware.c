@@ -72,9 +72,15 @@ uint8 descBuf[DESC_BUF_SIZE];
 
 vos_mutex_t rxLock;
 vos_mutex_t pktLock;	// one whole packet (and the NEWFRAME pins) at a time
-vos_mutex_t slotLock;	// slot ownership, connectedCount, rescan
+vos_mutex_t slotLock;	// slot ownership, connectedCount, kick
+vos_mutex_t kbdLock;	// kbd[], kbdValid[]
 int connectedCount = 0;
-uint8 rescan[2];	// scans left for each port
+uint8 rescan[2];	// scans left for each port (manager only)
+uint8 kick[2];		// a reader stopped: rescan this port
+// last keyboard report of each slot: the cores clear their key matrix on
+// every keyboard packet, so all keyboards of a port are sent as one
+uint8 kbd[MAX_SLOTS][PACKET_DATA_LEN];
+uint8 kbdValid[MAX_SLOTS];
 uint8 nextzxMode = 0;
 
 void manager(void);
@@ -219,7 +225,8 @@ void main(void)
 	{
 		usbHostHID_init(VOS_DEV_USBHOST_HID_1 + i);
 		slots[i].hHID = NULL;
-		slots[i].ifDev = 0;
+				slots[i].ifDev = 0;
+		kbdValid[i] = 0;
 		vos_init_semaphore(&slots[i].go, 0);
 	}
 
@@ -236,15 +243,17 @@ void main(void)
 	vos_unlock_mutex(&rxLock);
 	vos_init_mutex(&pktLock, 1);
 	vos_unlock_mutex(&pktLock);
-	vos_init_mutex(&slotLock, 1);
+		vos_init_mutex(&slotLock, 1);
 	vos_unlock_mutex(&slotLock);
+	vos_init_mutex(&kbdLock, 1);
+	vos_unlock_mutex(&kbdLock);
 
 	iomux_setup();
 
 	// start processes
 	vos_create_thread_ex(20, 1024, manager, "Manager", 0);
 	for (i = 0; i < MAX_SLOTS; i++)
-		vos_create_thread_ex(20, 512, reader, "Reader", sizeof(uint8), i);
+		vos_create_thread_ex(20, 768, reader, "Reader", sizeof(uint8), i);
 
 	vos_start_scheduler();
 
@@ -291,7 +300,8 @@ void send_packet(uint8 hostId, uint8 deviceType, uint8 *report, uint16 len)
 	vos_unlock_mutex(&rxLock);
 #endif
 	// let the last byte leave the UART before NEWFRAME drops
-	vos_delay_msecs(1);
+		// (2: one tick can be shorter than 1 ms)
+	vos_delay_msecs(2);
 	vos_gpio_write_pin(PKGSTARTPIN, 0);
 	vos_gpio_write_pin(PKGSTARTPIN2, 0);
 
@@ -437,8 +447,13 @@ uint8 hid_probe(VOS_HANDLE hHID, usbhost_ioctl_cb_class_t *cls, slot_t *s)
 	}
 	// otherwise the old way: Generic Desktop usage of the first collection,
 	// reports passed through
-	else if (descBuf[0] == 0x05 && descBuf[1] == 0x01 && descBuf[2] == 0x09)
+		else if (descBuf[0] == 0x05 && descBuf[1] == 0x01 && descBuf[2] == 0x09)
+	{
+		// only types the cores know (and that leave the port bit alone)
 		deviceType = descBuf[3];
+		if (deviceType != 0x02 && deviceType != 0x04 && deviceType != 0x06)
+			deviceType = 0;
+	}
 #ifdef DEBUG
 	message("Parsed functions ");
 	number(hp->nfunc);
@@ -462,6 +477,47 @@ uint8 hid_probe(VOS_HANDLE hHID, usbhost_ioctl_cb_class_t *cls, slot_t *s)
 	return deviceType;
 }
 
+// Store slot n's keyboard report (NULL: keyboard gone) and send the union
+// of all keyboards on its port: modifiers ORed, key codes concatenated.
+void send_keyboard(uint8 n, uint8 *report)
+{
+	uint8 out[PACKET_DATA_LEN];
+	uint8 i, j, k, nkeys = 0;
+	uint8 pn = slots[n].usbPort;
+
+	vos_lock_mutex(&kbdLock);
+	if (report)
+	{
+		for (i = 0; i < PACKET_DATA_LEN; i++)
+			kbd[n][i] = report[i];
+		kbdValid[n] = 1;
+	}
+	else
+		kbdValid[n] = 0;
+
+	for (i = 0; i < PACKET_DATA_LEN; i++)
+		out[i] = 0;
+	for (i = 0; i < MAX_SLOTS; i++)
+	{
+		if (!kbdValid[i])
+			continue;
+		if (slots[i].usbPort != pn)
+			continue;
+		out[0] |= kbd[i][0];
+		for (j = 2; j < PACKET_DATA_LEN; j++)
+		{
+			k = kbd[i][j];
+			if (k != 0 && nkeys < 6)
+			{
+				out[2 + nkeys] = k;
+				nkeys++;
+			}
+		}
+	}
+	send_packet(pn, 0x06, out, PACKET_DATA_LEN);
+	vos_unlock_mutex(&kbdLock);
+}
+
 // Reader thread: serves one slot. The manager fills the slot and signals
 // "go"; the thread forwards reports until the device goes away, then frees
 // the slot and asks for a rescan of its port.
@@ -470,8 +526,8 @@ void reader(uint8 n)
 	slot_t *s = &slots[n];
 	unsigned char status;
 	unsigned short num_read;
-		uint8 out[PACKET_DATA_LEN];
-	uint8 kind;
+			uint8 out[PACKET_DATA_LEN];
+	uint8 kind, i;
 	hp_dev_t *hp;
 
 	// VinC crashes on &s->hp in an expression
@@ -501,23 +557,35 @@ void reader(uint8 n)
 			}
 			if (num_read == 0)
 				continue;
-			if (s->parsed)
+						if (s->parsed)
 			{
-				if (hp_translate(hp, s->buf, num_read, out, &kind))
-					send_packet(s->usbPort, kind, out, PACKET_DATA_LEN);
+				if (!hp_translate(hp, s->buf, num_read, out, &kind))
+					continue;
 			}
 			else
-				send_packet(s->usbPort, s->kind, s->buf, num_read);
+			{
+				kind = s->kind;
+				for (i = 0; i < PACKET_DATA_LEN; i++)
+					out[i] = (i < num_read) ? s->buf[i] : (uint8)0;
+			}
+			if (kind == 0x06)
+				send_keyboard(n, out);
+			else
+				send_packet(s->usbPort, kind, out, PACKET_DATA_LEN);
 		}
 
-		HID_detach(s->hHID);
+				HID_detach(s->hHID);
+
+		// release the keys this keyboard was holding
+		if (kbdValid[n])
+			send_keyboard(n, NULL);
 
 		vos_lock_mutex(&slotLock);
 		s->hHID = NULL;
 		s->ifDev = 0;
 		connectedCount--;
-		// unplugged, or a transient error: either way look at the port again
-		rescan[s->usbPort] = ATTACH_TRIES;
+				// unplugged, or a transient error: either way look at the port again
+		kick[s->usbPort] = 1;
 		vos_unlock_mutex(&slotLock);
 	}
 }
@@ -618,6 +686,57 @@ uint8 scan_port(uint8 pn)
 	return failures;
 }
 
+#ifdef DEBUG
+// Check the parser as compiled by VinC against two known answers
+// (same data as test/test_hidparse.c).
+uint8 stMouseDesc[] = { 0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x02, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x10, 0x15, 0x00, 0x25, 0x01, 0x95, 0x10, 0x75, 0x01, 0x81, 0x02, 0x05, 0x01, 0x16, 0x01, 0xF8, 0x26, 0xFF, 0x07, 0x75, 0x0C, 0x95, 0x02, 0x09, 0x30, 0x09, 0x31, 0x81, 0x06, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x09, 0x38, 0x81, 0x06, 0xC0, 0xC0 };
+uint8 stMouseRep[] = { 0x02, 0x01, 0x00, 0x2C, 0xB1, 0xFF, 0xFF };
+uint8 stMouseOut[] = { 0x01, 0x7F, 0xFB, 0xFF, 0x00, 0x00, 0x00, 0x00 };
+uint8 stPadDesc[] = { 0x05, 0x01, 0x09, 0x04, 0xA1, 0x01, 0xA1, 0x02, 0x75, 0x08, 0x95, 0x05, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x35, 0x00, 0x46, 0xFF, 0x00, 0x09, 0x30, 0x09, 0x30, 0x09, 0x30, 0x09, 0x30, 0x09, 0x31, 0x81, 0x02, 0x75, 0x04, 0x95, 0x01, 0x25, 0x07, 0x46, 0x3B, 0x01, 0x65, 0x14, 0x09, 0x39, 0x81, 0x42, 0x65, 0x00, 0x75, 0x01, 0x95, 0x0C, 0x25, 0x01, 0x45, 0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x0C, 0x81, 0x02, 0x06, 0x00, 0xFF, 0x75, 0x01, 0x95, 0x08, 0x25, 0x01, 0x45, 0x01, 0x09, 0x01, 0x81, 0x02, 0xC0, 0xA1, 0x02, 0x75, 0x08, 0x95, 0x07, 0x46, 0xFF, 0x00, 0x26, 0xFF, 0x00, 0x09, 0x02, 0x91, 0x02, 0xC0, 0xC0 };
+uint8 stPadRep[] = { 0x7F, 0x7F, 0x7F, 0xFF, 0x00, 0x5F, 0x21, 0x00 };
+uint8 stPadOut[] = { 0x7F, 0x7F, 0x7F, 0xFF, 0x00, 0x5F, 0x21, 0x00 };
+hp_dev_t stDev;
+
+uint8 self_test_one(uint8 *desc, uint16 dlen, uint8 *rep, uint16 rlen, uint8 wantKind, uint8 *want)
+{
+	uint8 out[PACKET_DATA_LEN];
+	uint8 kind = 0;
+	uint8 i;
+
+	hp_parse(desc, dlen, &stDev);
+	if (!hp_translate(&stDev, rep, rlen, out, &kind))
+		return 0;
+	if (kind != wantKind)
+		return 0;
+	for (i = 0; i < PACKET_DATA_LEN; i++)
+	{
+		if (out[i] != want[i])
+			return 0;
+	}
+	return 1;
+}
+
+void self_test(void)
+{
+	message("Parser self test: mouse ");
+	message(self_test_one(stMouseDesc, sizeof(stMouseDesc), stMouseRep, sizeof(stMouseRep), 0x02, stMouseOut) ? "PASS" : "FAIL");
+	message(", gamepad ");
+	message(self_test_one(stPadDesc, sizeof(stPadDesc), stPadRep, sizeof(stPadRep), 0x04, stPadOut) ? "PASS" : "FAIL");
+	message(eol);
+}
+#endif
+
+unsigned char usbhost_connect_state(VOS_HANDLE hUSBp)
+{
+	unsigned char connectstate = PORT_STATE_DISCONNECTED;
+	usbhost_ioctl_cb_t hc_iocb;
+
+	hc_iocb.ioctl_code = VOS_IOCTL_USBHOST_GET_CONNECT_STATE;
+	hc_iocb.get = &connectstate;
+	vos_dev_ioctl(hUSBp, &hc_iocb);
+	return connectstate;
+}
+
 // Manager thread: watches both ports for (re)enumeration, including
 // devices plugged into hubs, attaches HID interfaces to free slots,
 // blinks the LED while nothing is connected and follows the core mode.
@@ -627,7 +746,7 @@ void manager(void)
 	unsigned short enumHandle[2];
 	unsigned short h;
 	uint8 wait[2];
-	uint8 pn, todo, blink = 0;
+	uint8 pn, blink = 0;
 
 	for (pn = 0; pn < 2; pn++)
 	{
@@ -637,7 +756,8 @@ void manager(void)
 		hc_iocb.ioctl_code = VOS_IOCTL_USBHOST_SET_HANDLE_MODE_EXTENDED;
 		vos_dev_ioctl(hUSB[pn], &hc_iocb);
 		enumHandle[pn] = 0;
-		rescan[pn] = 0;
+		rescan[pn] = ATTACH_TRIES;	// devices present at power-up
+		kick[pn] = 0;
 		wait[pn] = 0;
 	}
 
@@ -649,6 +769,7 @@ void manager(void)
 		number((uint8)(hfree >> 8)); number((uint8) hfree);
 		message(eol);
 	}
+	self_test();
 #endif
 
 	while (1)
@@ -670,8 +791,6 @@ void manager(void)
 			hc_iocb.ioctl_code = VOS_IOCTL_USBHOST_GET_ENUMERATION_HANDLE;
 			hc_iocb.get = &h;
 			vos_dev_ioctl(hUSB[pn], &hc_iocb);
-
-			vos_lock_mutex(&slotLock);
 			if (h != enumHandle[pn])
 			{
 				// something was plugged or unplugged on this port
@@ -679,10 +798,16 @@ void manager(void)
 				rescan[pn] = ATTACH_TRIES;
 				wait[pn] = 2;	// let enumeration settle
 			}
-			todo = rescan[pn];
+
+			vos_lock_mutex(&slotLock);
+			if (kick[pn])
+			{
+				kick[pn] = 0;
+				rescan[pn] = ATTACH_TRIES;
+			}
 			vos_unlock_mutex(&slotLock);
 
-			if (!todo)
+			if (!rescan[pn])
 				continue;
 			if (wait[pn])
 			{
@@ -691,13 +816,15 @@ void manager(void)
 			}
 			wait[pn] = SCAN_TICKS;
 
-			todo = scan_port(pn) ? todo - 1 : 0;
+			// nothing to look at until the port (and any hub) is enumerated;
+			// that does not use up the scans
+			if (usbhost_connect_state(hUSB[pn]) != PORT_STATE_ENUMERATED)
+				continue;
 
-			vos_lock_mutex(&slotLock);
-			// a reader that stopped meanwhile has asked for a full rescan
-			if (rescan[pn] != ATTACH_TRIES || todo == 0)
-				rescan[pn] = todo;
-			vos_unlock_mutex(&slotLock);
+			if (scan_port(pn))
+				rescan[pn]--;
+			else
+				rescan[pn] = 0;
 		}
 	}
 }

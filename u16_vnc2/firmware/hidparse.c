@@ -4,6 +4,7 @@
 
 #define HP_MAX_USAGES 8
 #define HP_MAX_IDS 8
+#define HP_NONE 0xFF		// no current function (no signed char needed)
 
 // item tags (prefix byte with the size bits cleared)
 #define IT_INPUT 0x80
@@ -135,13 +136,13 @@ static void variable_element(hp_func_t *fn, hp_state_t *st, uint16 page, uint16 
 	}
 }
 
-static void input_item(hp_dev_t *dev, int8 cur, hp_state_t *st, uint8 flags)
+static void input_item(hp_dev_t *dev, uint8 cur, hp_state_t *st, uint8 flags)
 {
 	hp_func_t *fn;
 	uint16 *pos = bit_offset(st);
 	uint16 i, usage, page, off;
 
-	if (cur >= 0)
+	if (cur != HP_NONE)
 	{
 		fn = (dev->fn + cur);
 		if (!fn->ridSet)
@@ -211,7 +212,7 @@ uint8 hp_parse(uint8 *desc, uint16 len, hp_dev_t *dev)
 	uint8 b, size, tag, depth = 0;
 	uint32 data;
 	int32 sdata;
-	int8 cur = -1;
+	uint8 cur = HP_NONE;
 	uint8 kind;
 
 	// the compiler for VNC2 has no memset in scope here
@@ -314,10 +315,10 @@ uint8 hp_parse(uint8 *desc, uint16 len, hp_dev_t *dev)
 					else if (st.usage[0] == 0x06 || st.usage[0] == 0x07)
 						kind = HP_KEYBOARD;
 				}
-				cur = -1;
+				cur = HP_NONE;
 				if (kind && dev->nfunc < HP_MAX_FUNCS)
 				{
-					cur = (int8) dev->nfunc;
+					cur = dev->nfunc;
 					dev->fn[dev->nfunc].kind = kind;
 					dev->nfunc++;
 				}
@@ -329,7 +330,7 @@ uint8 hp_parse(uint8 *desc, uint16 len, hp_dev_t *dev)
 			if (depth)
 				depth--;
 			if (depth == 0)
-				cur = -1;
+				cur = HP_NONE;
 			clear_locals(&st);
 			break;
 		case IT_INPUT:
