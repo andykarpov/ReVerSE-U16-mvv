@@ -46,7 +46,7 @@ uint8 buf[64];
 uint8 buf2[64];
 
 vos_mutex_t rxLock;
-vos_mutex_t spiLock;
+vos_mutex_t pktLock;	// one whole packet (and the NEWFRAME pin) at a time
 int connectedCount = 0;
 
 #ifdef DEBUG
@@ -179,6 +179,8 @@ void main(void)
 	// init mutexes
 	vos_init_mutex(&rxLock, 1);
 	vos_unlock_mutex(&rxLock);
+	vos_init_mutex(&pktLock, 1);
+	vos_unlock_mutex(&pktLock);
 
 	iomux_setup();
 
@@ -275,6 +277,40 @@ void HID_detach(VOS_HANDLE hHID)
 void led(uint8 on)
 {
 	vos_gpio_write_pin(LEDPIN, on);
+}
+
+// Send one packet to the FPGA: header byte (port in bit 7, device kind in
+// bits 6..0) followed by the report, zero padded to 8 bytes.
+// Both port threads call this; the packet lock keeps their bytes and the
+// NEWFRAME pin from interleaving.
+void send_packet(uint8 hostId, uint8 deviceType, uint8 *report, uint16 len)
+{
+	uint16 i;
+
+	vos_lock_mutex(&pktLock);
+
+	// pkg start gpio
+	vos_gpio_write_pin(PKGSTARTPIN, 1);
+
+	// send port id in first bit and deviceType in remaining
+	number((uint8)((hostId << 7) | deviceType));
+
+	for (i = 0; i < len; i++)
+	{
+		number(report[i]);
+	}
+
+	// for mouse - make the similar buffer size with keyboard and joystick
+	for (; i < 8; i++)
+	{
+		number(0);
+	}
+#ifdef DEBUG
+	message(eol);
+#endif
+	vos_gpio_write_pin(PKGSTARTPIN, 0);
+
+	vos_unlock_mutex(&pktLock);
 }
 		
 
@@ -401,29 +437,7 @@ void firmware(uint8 hostId, uint8 hidId)
 					{
 						if (vos_dev_read(hUSBHOST_HID, localBuf, (uint16)reportLen, &num_read) == USBHOSTHID_OK)
 						{
-							uint8 gpioval;
-							
-							// pkg start gpio
-							vos_gpio_write_pin(PKGSTARTPIN, 1);
-							
-							// send port id in first bit and deviceType in remaining
-							number(hostId << 7 | deviceType);								
-							// number(reportLen);
-						
-							for (byteCount = 0; byteCount < num_read; byteCount++)
-							{
-								number((unsigned char) localBuf[byteCount]);
-							}
-
-							// for mouse - make the similar buffer size with keyboard and joystick
-							for (;byteCount < 8; byteCount++)
-							{
-								number(0);
-							}
-#ifdef DEBUG			
-							message(eol);
-#endif				
-							vos_gpio_write_pin(PKGSTARTPIN, 0);
+							send_packet(hostId, deviceType, localBuf, num_read);
 						}
 						else
 						{
