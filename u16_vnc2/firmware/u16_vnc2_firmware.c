@@ -320,160 +320,171 @@ void send_packet(uint8 hostId, uint8 deviceType, uint8 *report, uint16 len)
 }
 		
 
+// Returns non-zero while a device is enumerated on the port.
+uint8 port_enumerated(VOS_HANDLE hUSB)
+{
+	return usbhost_connect_state(hUSB) == PORT_STATE_ENUMERATED;
+}
+
+// Read the report descriptor and input report size of an attached HID
+// device. Returns the device kind (HID Generic Desktop usage: 2 mouse,
+// 4 joystick, 6 keyboard, ...) or 0 if the device is not supported.
+uint8 hid_probe(VOS_HANDLE hHID, uint8 *localBuf, uint8 *reportLen)
+{
+	usbHostHID_ioctl_t hid_iocb;
+	unsigned char status;
+	uint8 deviceType;
+
+	// get report descriptor
+	hid_iocb.descriptorType = USB_DESCRIPTOR_TYPE_REPORT;
+	hid_iocb.descriptorIndex = USB_HID_DESCRIPTOR_INDEX_ZERO;
+	hid_iocb.Length = REPORT_BUF_SIZE;
+	hid_iocb.get.data = localBuf;
+	hid_iocb.ioctl_code = VOS_IOCTL_USBHOSTHID_GET_DESCRIPTOR;
+	status = vos_dev_ioctl(hHID, &hid_iocb);
+	if (status != USBHOSTHID_OK)
+	{
+#ifdef DEBUG
+		message("Get report descriptor failed - code ");
+		number(status);
+		message(eol);
+#endif
+		return 0;
+	}
+#ifdef DEBUG
+	{
+		int i;
+		message("Report descriptor:\r");
+		for (i = 0; i < REPORT_BUF_SIZE; i++)
+		{
+			if ((i & 7) == 0)
+			{
+				message(eol); number((unsigned char) i); message(": ");
+			}
+			number((unsigned char) localBuf[i]); message(" ");
+		}
+		message(eol);
+	}
+#endif
+	// check for Generic desktop and usage start
+	if (localBuf[0] != 0x05 || localBuf[1] != 0x01 || localBuf[2] != 0x09)
+	{
+#ifdef DEBUG
+		message("Unrecognized device\r\n");
+#endif
+		return 0;
+	}
+	deviceType = localBuf[3];
+
+	// get report length (typically 8 but can be up to 64)
+	hid_iocb.ioctl_code = VOS_IOCTL_USBHOSTHID_GET_IN_REPORT_SIZE;
+	status = vos_dev_ioctl(hHID, &hid_iocb);
+	if (status != USBHOSTHID_OK)
+	{
+#ifdef DEBUG
+		message("Get Report Length failed - code ");
+		number(status);
+		message(eol);
+#endif
+		return 0;
+	}
+	// never read more than the receive buffer holds
+	if (hid_iocb.Length > REPORT_BUF_SIZE)
+		hid_iocb.Length = REPORT_BUF_SIZE;
+	*reportLen = (uint8) hid_iocb.Length;
+
+	return deviceType;
+}
+
 void firmware(uint8 hostId, uint8 hidId)
 {
-	/* Thread code to be added here */
-
-	usbHostHID_ioctl_t	hid_iocb;
-	usbhost_device_handle ifDev; 			// device handle
-	usbhost_ioctl_cb_t hc_iocb;				// Host Controller ioctl request block
-	unsigned char byteCount,status;
+	unsigned char status;
 	unsigned short num_read;
-	uint8 reportLen;
-	uint8 deviceType = 0;
-	VOS_HANDLE hUSBHOST; 
+	uint8 reportLen = 0;
+	uint8 deviceType;
+	VOS_HANDLE hUSBHOST;
 	VOS_HANDLE hUSBHOST_HID;
 	uint8 * localBuf = hostId == 0 ? &buf[0] : &buf2[0];
 
-	do
-	{
-        hUSBHOST = vos_dev_open(hostId);
+	// the host controller handle stays open for the life of the thread
+	hUSBHOST = vos_dev_open(hostId);
 
+	while (1)
+	{
+		// wait for enumeration to complete
 		do
-		{				
-			// wait for enumeration to complete
+		{
 			vos_delay_msecs(250);
 			if(!connectedCount)
 				led(OFF);
 			vos_delay_msecs(250);
 			led(ON);
-			
-#ifdef DEBUG			
+
+#ifdef DEBUG
 			message("Waiting for enumeration ");
 			number(hostId);
 			message(eol);
-#endif		
-			
-				
-			status = usbhost_connect_state(hUSBHOST);
-			
-		} while (status != PORT_STATE_ENUMERATED);
+#endif
+		} while (!port_enumerated(hUSBHOST));
 
-		if (status == PORT_STATE_ENUMERATED)
+#ifdef DEBUG
+		message("Enumeration complete ");
+		number(hostId);
+		message(eol);
+#endif
+
+		hUSBHOST_HID = hid_attach(hUSBHOST, hidId);
+		if (hUSBHOST_HID == NULL)
 		{
-#ifdef DEBUG			
-			message("Enumeration complete ");
-			number(hostId);
+#ifdef DEBUG
+			message("No HID device found");
 			message(eol);
-#endif			
-			
-			hUSBHOST_HID = hid_attach(hUSBHOST, hidId);
-			if (hUSBHOST_HID == NULL)
-			{
-#ifdef DEBUG			
-				message("No HID device found - code ");
-				number(status);
-				message(eol);
-#endif				
-				continue;
-			}
+#endif
+			// not a HID device: leave it alone until it is unplugged
+			while (port_enumerated(hUSBHOST))
+				vos_delay_msecs(500);
+			continue;
+		}
 
+		deviceType = hid_probe(hUSBHOST_HID, localBuf, &reportLen);
+		if (deviceType == 0)
+		{
+			// unsupported HID device: release it and wait for unplug
+			HID_detach(hUSBHOST_HID);
+			while (port_enumerated(hUSBHOST))
+				vos_delay_msecs(500);
+			continue;
+		}
 
-			// get report descriptor
-			hid_iocb.descriptorType = USB_DESCRIPTOR_TYPE_REPORT;
-			hid_iocb.descriptorIndex = USB_HID_DESCRIPTOR_INDEX_ZERO;
-			hid_iocb.Length = 0x40;
-			hid_iocb.get.data=localBuf;
-			hid_iocb.ioctl_code = VOS_IOCTL_USBHOSTHID_GET_DESCRIPTOR;
-			status = vos_dev_ioctl(hUSBHOST_HID, &hid_iocb);
+		connectedCount++;
+		led(ON);
+
+		while (1)
+		{
+			status = vos_dev_read(hUSBHOST_HID, localBuf, (uint16)reportLen, &num_read);
 			if (status != USBHOSTHID_OK)
 			{
-#ifdef DEBUG			
-				message("Get report descriptor failed - code ");
+#ifdef DEBUG
+				message("USB Read Failed - code ");
 				number(status);
 				message(eol);
-#endif				
-				continue;
+#endif
+				break;
 			}
-#ifdef DEBUG			
-			{
-				int i;
-				message("Report descriptor:\r");
-				for(i = 0; i < 0x40; i++)
-				{
-					if (i==0x00 || i==0x08 || i==0x10 || i==0x18 || i==0x20 || i==0x28 || i==0x30 || i==0x38)
-					{
-						message(eol); number((unsigned char) i); message(": ");
-					}
-					number((unsigned char) localBuf[i]); message(" ");
-				}
-				message(eol);
-			}
-#endif		
-			// check for Generic desktop and usage start
-			if(localBuf[0] != 0x05 || localBuf[1] != 0x01 || localBuf[2] != 0x09)
-			{
-#ifdef DEBUG			
-				message("Unrecognized device\r\n");				
-#endif				
-				continue;
-			}
-			deviceType = localBuf[3];
+			send_packet(hostId, deviceType, localBuf, num_read);
+		}
 
-			// get report length (typically 8 but can be up to 64)
-			hid_iocb.ioctl_code = VOS_IOCTL_USBHOSTHID_GET_IN_REPORT_SIZE;
-			status = vos_dev_ioctl(hUSBHOST_HID, &hid_iocb);
-			if (status != USBHOSTHID_OK)
-			{
-#ifdef DEBUG			
-				message("Get Report Length failed - code ");
-				number(status);
-				message(eol);
-#endif				
-				continue;
-			}
-			// never read more than the receive buffer holds
-			if (hid_iocb.Length > REPORT_BUF_SIZE)
-				hid_iocb.Length = REPORT_BUF_SIZE;
-			reportLen = (uint8) hid_iocb.Length; 
-						
-			if (status == USBHOSTHID_OK)
-			{
-					connectedCount++;			
-					led(ON);
-					
-					while (1)
-					{
-						if (vos_dev_read(hUSBHOST_HID, localBuf, (uint16)reportLen, &num_read) == USBHOSTHID_OK)
-						{
-							send_packet(hostId, deviceType, localBuf, num_read);
-						}
-						else
-						{
-#ifdef DEBUG			
-							message("USB Read Failed - code ");
-							number(status);
-							message(eol);
-#endif				
-							break;
-						}
-					}
-			}
-
-#ifdef DEBUG			
+#ifdef DEBUG
 		message("Disconnected ");
 		number(hostId);
 		message(eol);
-#endif				
+#endif
 		connectedCount--;
 		if(!connectedCount)
 			led(OFF);
-			
-		} // end of if PORT_STATE_ENUMERATED
 
-		vos_dev_close(hUSBHOST_HID);
-	        vos_dev_close(hUSBHOST);
-
-	} while (1);
+		// detach and close the HID driver; if the device is still plugged
+		// in (read error), the next loop re-attaches it
+		HID_detach(hUSBHOST_HID);
+	}
 }
-
