@@ -42,8 +42,10 @@ VOS_HANDLE hUART; // UART Interface Driver
 VOS_HANDLE hGPIO_PORT_A; // GPIO Port A Driver
 
 #define MAX_STRING_LEN 255
-uint8 buf[64];
-uint8 buf2[64];
+#define REPORT_BUF_SIZE 64	// per-port receive buffer
+#define PACKET_DATA_LEN 8	// FPGA deserializers expect exactly 8 data bytes
+uint8 buf[REPORT_BUF_SIZE];
+uint8 buf2[REPORT_BUF_SIZE];
 
 vos_mutex_t rxLock;
 vos_mutex_t pktLock;	// one whole packet (and the NEWFRAME pin) at a time
@@ -295,13 +297,17 @@ void send_packet(uint8 hostId, uint8 deviceType, uint8 *report, uint16 len)
 	// send port id in first bit and deviceType in remaining
 	number((uint8)((hostId << 7) | deviceType));
 
+	// longer reports would overrun the 0..8 byte counter in the FPGA
+	if (len > PACKET_DATA_LEN)
+		len = PACKET_DATA_LEN;
+
 	for (i = 0; i < len; i++)
 	{
 		number(report[i]);
 	}
 
 	// for mouse - make the similar buffer size with keyboard and joystick
-	for (; i < 8; i++)
+	for (; i < PACKET_DATA_LEN; i++)
 	{
 		number(0);
 	}
@@ -426,6 +432,9 @@ void firmware(uint8 hostId, uint8 hidId)
 #endif				
 				continue;
 			}
+			// never read more than the receive buffer holds
+			if (hid_iocb.Length > REPORT_BUF_SIZE)
+				hid_iocb.Length = REPORT_BUF_SIZE;
 			reportLen = (uint8) hid_iocb.Length; 
 						
 			if (status == USBHOSTHID_OK)
