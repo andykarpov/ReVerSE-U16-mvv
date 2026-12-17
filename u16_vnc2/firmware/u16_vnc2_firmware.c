@@ -31,9 +31,13 @@
 
 #define ON 1
 #define OFF 0
+// NEWFRAME (high while a packet is sent): pin 12 (GPIO A1) for most cores,
+// also mirrored to pin 30 (GPIO A5) for u16_nextzx, which takes it on
+// USB_SI and drives USB_NCS (VNC2 pin 32, GPIO A3) low to ask for it.
 #define PKGSTARTPIN GPIO_A_1
+#define PKGSTARTPIN2 GPIO_A_5
 #define LEDPIN GPIO_A_2
-//#define NEWMODEPIN GPIO_A_3
+#define NEXTZXPIN GPIO_A_3
 
 
 void firmware(uint8 hostId, uint8 hidId);
@@ -95,6 +99,38 @@ void number(uint8 val)
 
 }
 
+uint8 nextzxMode = 0;
+
+// Pin 30 goes to FPGA pin 50 (USB_SI). Only drive it when the core asks for
+// it: other cores may use that FPGA pin as an output.
+void pin30_as_output(uint8 on)
+{
+	if (on)
+	{
+		vos_iomux_define_output(30, IOMUX_OUT_GPIO_PORT_A_5);
+		vos_iocell_set_config(30, 3, 0, 1, VOS_IOCELL_PULL_DOWN_75K);
+	}
+	else
+	{
+		vos_iomux_define_input(30, IOMUX_IN_GPIO_PORT_A_5);
+		vos_iocell_set_config(30, 0, 0, 0, VOS_IOCELL_PULL_DOWN_75K);
+	}
+}
+
+// Follow the core: a nextzx core holds VNC2 pin 32 low.
+void check_core_mode(void)
+{
+	uint8 val = 1;
+
+	vos_gpio_read_pin(NEXTZXPIN, &val);
+	val = val ? 0 : 1;
+	if (val != nextzxMode)
+	{
+		nextzxMode = val;
+		pin30_as_output(val);
+	}
+}
+
 void iomux_setup(void)
 {	
 		// Debugger to pin 11 as Bi-Directional.
@@ -105,9 +141,11 @@ void iomux_setup(void)
 		// GPIO_Port_A_2 to pin 14 as Output.
 		vos_iomux_define_output(14, IOMUX_OUT_GPIO_PORT_A_2);
 		vos_iocell_set_config(14, 3, 0, 0, 2);
-		// GPIO_Port_A_3 to pin 15 as Output.
-		vos_iomux_define_output(15, IOMUX_OUT_GPIO_PORT_A_3);
-		vos_iocell_set_config(15, 0, 0, 0, 2);
+		// GPIO_Port_A_3 to pin 32 as Input (low: u16_nextzx wants NEWFRAME on pin 30).
+		vos_iomux_define_input(32, IOMUX_IN_GPIO_PORT_A_3);
+		vos_iocell_set_config(32, 3, 0, 1, VOS_IOCELL_PULL_UP_75K);
+		// pin 30 stays an input until a nextzx core asks for it
+		pin30_as_output(0);
 		// UART_TXD to pin 23 as Output.
 		vos_iomux_define_output(23, IOMUX_OUT_UART_TXD);
 		// UART_RXD to pin 24 as Input.
@@ -161,7 +199,7 @@ void main(void)
 	hGPIO_PORT_A = vos_dev_open(VOS_DEV_GPIO_PORT_A);
 
 	// Init GPIO pins
-	vos_gpio_set_port_mode(GPIO_PORT_A, 0b00101110);	// PIN to output 
+	vos_gpio_set_port_mode(GPIO_PORT_A, 0b00100110);	// A1, A2, A5 outputs; A3 input
 	vos_gpio_write_port(GPIO_PORT_A, 0x00);
 
 	
@@ -293,8 +331,11 @@ void send_packet(uint8 hostId, uint8 deviceType, uint8 *report, uint16 len)
 
 	vos_lock_mutex(&pktLock);
 
+	check_core_mode();
+
 	// pkg start gpio
 	vos_gpio_write_pin(PKGSTARTPIN, 1);
+	vos_gpio_write_pin(PKGSTARTPIN2, 1);
 
 	// send port id in first bit and deviceType in remaining
 	number((uint8)((hostId << 7) | deviceType));
@@ -311,12 +352,15 @@ void send_packet(uint8 hostId, uint8 deviceType, uint8 *report, uint16 len)
 	// for mouse - make the similar buffer size with keyboard and joystick
 	for (; i < PACKET_DATA_LEN; i++)
 	{
-		number(0);
+		number((uint8)0);
 	}
 #ifdef DEBUG
 	message(eol);
 #endif
+	// let the last byte leave the UART before NEWFRAME drops
+	vos_delay_msecs(1);
 	vos_gpio_write_pin(PKGSTARTPIN, 0);
+	vos_gpio_write_pin(PKGSTARTPIN2, 0);
 
 	vos_unlock_mutex(&pktLock);
 }
