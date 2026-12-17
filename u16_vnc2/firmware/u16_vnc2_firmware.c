@@ -15,6 +15,7 @@
 #include "GPIO.h"
 #include "USBHID.h"
 #include "USBHostHID.h"
+#include "hidparse.h"
 
 #define VOS_DEV_USBHOST_1 0
 #define VOS_DEV_USBHOST_2 1
@@ -44,7 +45,7 @@
 
 #define MAX_STRING_LEN 255
 #define REPORT_BUF_SIZE 64	// per-slot receive buffer
-#define DESC_BUF_SIZE 64	// report descriptor buffer (probing only)
+#define DESC_BUF_SIZE 256	// report descriptor buffer (probing only)
 #define PACKET_DATA_LEN 8	// FPGA deserializers expect exactly 8 data bytes
 #define ATTACH_TRIES 5		// scans of a port before giving up on an interface
 #define SCAN_TICKS 4		// manager ticks (250 ms) between scans
@@ -60,6 +61,8 @@ typedef struct _slot_t
 	uint8 usbPort;			// 0 or 1
 	uint8 kind;			// packet type: 2 mouse, 4 joystick, 6 keyboard
 	uint8 reportLen;		// bytes to read per report
+	uint8 parsed;			// translate reports with hp (else pass through)
+	hp_dev_t hp;			// report layout from the report descriptor
 	vos_semaphore_t go;		// starts the reader thread
 	uint8 buf[REPORT_BUF_SIZE];
 } slot_t;
@@ -360,11 +363,13 @@ VOS_HANDLE hid_attach(uint8 n, VOS_HANDLE hUSBp, usbhost_device_handle_ex ifDev)
 // Find the device kind and report size of an attached HID interface.
 // Returns the packet type (HID Generic Desktop usage: 2 mouse, 4 joystick,
 // 6 keyboard) or 0 if the interface is not supported.
-uint8 hid_probe(VOS_HANDLE hHID, usbhost_ioctl_cb_class_t *cls, uint8 *reportLen)
+uint8 hid_probe(VOS_HANDLE hHID, usbhost_ioctl_cb_class_t *cls, slot_t *s)
 {
 	usbHostHID_ioctl_t hid_iocb;
 	unsigned char status;
-	uint8 deviceType;
+		uint8 deviceType;
+	hp_dev_t *hp;
+
 
 	// A boot keyboard is switched to the boot protocol: its report is then
 	// always the 8-byte layout the FPGA expects (modifiers, reserved,
@@ -377,7 +382,8 @@ uint8 hid_probe(VOS_HANDLE hHID, usbhost_ioctl_cb_class_t *cls, uint8 *reportLen
 			message("Boot keyboard");
 			message(eol);
 #endif
-			*reportLen = PACKET_DATA_LEN;
+			s->reportLen = PACKET_DATA_LEN;
+			s->parsed = 0;
 			return 0x06;
 		}
 #ifdef DEBUG
@@ -419,16 +425,29 @@ uint8 hid_probe(VOS_HANDLE hHID, usbhost_ioctl_cb_class_t *cls, uint8 *reportLen
 		message(eol);
 	}
 #endif
-	// check for Generic desktop and usage start
-	if (descBuf[0] != 0x05 || descBuf[1] != 0x01 || descBuf[2] != 0x09)
+	// mice, keyboards and joysticks/gamepads, also several in one
+	// interface (report IDs); reports are translated to fixed layouts
+	s->parsed = 0;
+	deviceType = 0;
+		hp = &s->hp;
+	if (hp_parse(descBuf, DESC_BUF_SIZE, hp))
 	{
-#ifdef DEBUG
-		message("Unrecognized device");
-		message(eol);
-#endif
-		return 0;
+		s->parsed = 1;
+		deviceType = hp->fn[0].kind;
 	}
-	deviceType = descBuf[3];
+	// otherwise the old way: Generic Desktop usage of the first collection,
+	// reports passed through
+	else if (descBuf[0] == 0x05 && descBuf[1] == 0x01 && descBuf[2] == 0x09)
+		deviceType = descBuf[3];
+#ifdef DEBUG
+	message("Parsed functions ");
+	number(hp->nfunc);
+	message(" type ");
+	number(deviceType);
+	message(eol);
+#endif
+	if (deviceType == 0)
+		return 0;
 
 	// get report length (the interrupt endpoint packet size)
 	hid_iocb.ioctl_code = VOS_IOCTL_USBHOSTHID_GET_IN_REPORT_SIZE;
@@ -438,7 +457,7 @@ uint8 hid_probe(VOS_HANDLE hHID, usbhost_ioctl_cb_class_t *cls, uint8 *reportLen
 	// never read more than the receive buffer holds
 	if (hid_iocb.Length > REPORT_BUF_SIZE)
 		hid_iocb.Length = REPORT_BUF_SIZE;
-	*reportLen = (uint8) hid_iocb.Length;
+	s->reportLen = (uint8) hid_iocb.Length;
 
 	return deviceType;
 }
@@ -451,6 +470,12 @@ void reader(uint8 n)
 	slot_t *s = &slots[n];
 	unsigned char status;
 	unsigned short num_read;
+		uint8 out[PACKET_DATA_LEN];
+	uint8 kind;
+	hp_dev_t *hp;
+
+	// VinC crashes on &s->hp in an expression
+	hp = &s->hp;
 
 	while (1)
 	{
@@ -474,7 +499,14 @@ void reader(uint8 n)
 #endif
 				break;
 			}
-			if (num_read)
+			if (num_read == 0)
+				continue;
+			if (s->parsed)
+			{
+				if (hp_translate(hp, s->buf, num_read, out, &kind))
+					send_packet(s->usbPort, kind, out, PACKET_DATA_LEN);
+			}
+			else
 				send_packet(s->usbPort, s->kind, s->buf, num_read);
 		}
 
@@ -511,7 +543,7 @@ uint8 scan_port(uint8 pn)
 	usbhost_device_handle_ex next;
 	VOS_HANDLE hHID;
 	uint8 failures = 0;
-	uint8 n, kind, reportLen, owned;
+	uint8 n, kind, owned;
 
 	while (1)
 	{
@@ -558,7 +590,7 @@ uint8 scan_port(uint8 pn)
 		kind = 0;
 		if (hHID)
 		{
-			kind = hid_probe(hHID, &cls, &reportLen);
+			kind = hid_probe(hHID, &cls, &slots[n]);
 			if (kind == 0)
 				HID_detach(hHID);
 		}
@@ -573,7 +605,6 @@ uint8 scan_port(uint8 pn)
 		slots[n].ifDev = ifDev;
 		slots[n].usbPort = pn;
 		slots[n].kind = kind;
-		slots[n].reportLen = reportLen;
 		vos_unlock_mutex(&slotLock);
 #ifdef DEBUG
 		message("Slot ");
