@@ -123,13 +123,14 @@ class ProgLoader:
         if self.echo(0xFA):
             raise VNC2Error("device echoed 0xFA: this is a VNC1L, not a VNC2")
         if not (self.echo(0xFB) and self.echo(0xFF)):
-            raise VNC2Error("ProgLoader does not answer. Check: PROG# low during reset, "
-                            "TX/RX crossed, GND, CTS (try --no-rtscts), FPGA not driving the lines")
+            raise VNC2Error("ProgLoader does not answer. Check: PROG# low during reset, TX/RX crossed, "
+                            "GND; VNC2 CTS# (pin 26) is not connected on U16 - tie it to GND (or to the "
+                            "adapter RTS); use --no-rtscts if adapter CTS is not wired; FPGA must not drive "
+                            "the VNC2 lines")
         log("VNC2 ProgLoader found.")
 
     def set_baud(self, baud):
-        if baud == self.ser.baudrate:
-            return
+        # FT_Prog always sends the baud command, even for 115200, then re-syncs
         code = BAUD_CODES[baud]
         self.ser.write(bytes([CMD_BAUD, code]))
         self.ser.flush()
@@ -260,8 +261,7 @@ def main():
         if a.reset != "none":
             pl.enter()
         pl.detect()
-        if a.cmd != "check":
-            pl.set_baud(a.baud)
+        pl.set_baud(a.baud)
         if a.cmd == "write":
             do_write(pl, data, verify=not a.no_verify)
         elif a.cmd == "verify":
@@ -276,7 +276,7 @@ def main():
         rc = 130
     finally:
         try:
-            if pl.ser.baudrate != 115200:
+            if rc == 0 and pl.ser.baudrate != 115200:
                 pl.set_baud(115200)
         except Exception:
             pass
