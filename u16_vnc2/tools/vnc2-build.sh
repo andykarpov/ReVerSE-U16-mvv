@@ -18,6 +18,13 @@ export WINEPREFIX="${WINEPREFIX:-$TC/prefix}" WINEDEBUG="${WINEDEBUG:--all}" WIN
 OUT="" DBG=0
 LIBS=(kernel.a USBHost.a UART.a GPIO.a USBHostHID.a)
 usage() { sed -n '2,11p' "$0"; exit 2; }
+# never open windows: a crashing VinC would otherwise sit behind a
+# "Program Error" dialog until someone closes it
+unset DISPLAY WAYLAND_DISPLAY
+if [ ! -f "$WINEPREFIX/.no-crash-dialog" ]; then
+	"$WINE" reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f >/dev/null 2>&1 &&
+		touch "$WINEPREFIX/.no-crash-dialog"
+fi
 run() { timeout "${VNC2_TIMEOUT:-300}" "$WINE" "$@"; }
 while getopts "o:dl:h" opt; do
     case $opt in
