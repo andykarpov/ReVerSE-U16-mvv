@@ -26,8 +26,12 @@ export WINEPREFIX="${WINEPREFIX:-$TC/prefix}" WINEDEBUG="${WINEDEBUG:--all}" WIN
 unset DISPLAY WAYLAND_DISPLAY
 
 SHIM="$HERE/ftd2xx-shim/ftd2xx.dll"
-if [ ! -f "$SHIM" ] || [ "$HERE/ftd2xx-shim/ftd2xx_shim.c" -nt "$SHIM" ]; then
-	make -C "$HERE/ftd2xx-shim" >&2
+if command -v i686-w64-mingw32-gcc >/dev/null; then
+	if [ ! -f "$SHIM" ] || [ "$HERE/ftd2xx-shim/ftd2xx_shim.c" -nt "$SHIM" ]; then
+		make -C "$HERE/ftd2xx-shim" >&2
+	fi
+else
+	SHIM="$HERE/ftd2xx-shim/prebuilt/ftd2xx.dll"
 fi
 
 WORK=$(mktemp -d /tmp/vnc2dbg.XXXXXX)

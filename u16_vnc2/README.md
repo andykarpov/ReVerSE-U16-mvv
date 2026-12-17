@@ -145,6 +145,34 @@ u16_vnc2/tools/vnc2-dbgprog.sh /dev/ttyUSB0 -d "VNC2 Debug" build/u16_vnc2_firmw
 Порт передаётся только явно: Wine сам назначает COM33 и дальше всем `/dev/ttyACM*`,
 поэтому скрипт заводит для адаптера отдельный COM99.
 
+### То же под Windows
+
+Подключение то же, что на рисунке выше. Wine не нужен, `VinPrg.exe` запускается напрямую,
+но рядом с ним подкладывается та же подменная `ftd2xx.dll`.
+
+1. Установите Vinculum II Toolchain с сайта FTDI
+   (или просто положите куда-нибудь `VinPrg.exe` и `VinDbg.dll` из его `Tools\bin`).
+2. Подключите адаптер и посмотрите его номер COM-порта в диспетчере устройств
+   («Порты (COM и LPT)»). Драйверы CP210x, CH340 и FTDI VCP поддерживают 1 Мбод.
+3. В `cmd` из корня репозитория:
+
+```
+u16_vnc2\tools\vnc2-dbgprog.cmd COM5 -a
+u16_vnc2\tools\vnc2-dbgprog.cmd COM5 -d "VNC2 Debug" u16_vnc2\firmware\build\u16_vnc2_firmware.rom
+```
+
+Скрипт ищет `VinPrg.exe` в стандартной папке тулчейна (`C:\Program Files (x86)\FTDI\Vinculum II
+Toolchain\Tools\bin`); если он лежит в другом месте, задайте папку через
+`set VNC2_TOOLS=C:\путь\к\bin`. Программы он копирует в `%TEMP%\vnc2dbg` вместе с подменной
+DLL (`tools/ftd2xx-shim/prebuilt/ftd2xx.dll`), так что настоящая `ftd2xx.dll`, IDE и
+фирменный отладочный модуль продолжают работать как раньше. Лог обмена:
+`set VNC2_DBG_LOG=%TEMP%\dbg.log`. Отрезание эха включено по умолчанию
+(`set VNC2_DBG_ECHO=none` — выключить).
+
+Готовая `prebuilt/ftd2xx.dll` собрана из `ftd2xx_shim.c` командой
+`make -C u16_vnc2/tools/ftd2xx-shim` (mingw-w64, i686); Linux-скрипт берёт её же, если mingw
+не установлен.
+
 ## Прошивка: `vnc2prog.py` (UART ProgLoader)
 
 ```
