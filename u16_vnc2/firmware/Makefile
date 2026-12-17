@@ -3,7 +3,7 @@
 #   make flash PORT=/dev/ttyUSB0 [FLASH_OPTS=--no-rtscts]
 TOOLS   := ../tools
 SRC     := u16_vnc2_firmware.c
-LIBS    := -l stdio.a
+LIBS    := -l stdio.a -l string.a
 PORT    ?= /dev/ttyUSB0
 FLASH_OPTS ?=
 
